@@ -81,6 +81,9 @@ unsafe impl<T> Sync for Shared<T> {}
 impl<T> Shared<T> { pub fn get(&self) -> &T { &self.0 } }
 
 /// Stops Windows from parking the calling thread on slow cores when the window loses focus.
+#[cfg(not(windows))]
+fn full_speed() {}
+#[cfg(windows)]
 fn full_speed() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
