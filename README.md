@@ -40,6 +40,9 @@ simpler ones. `VKNPU_BASIC=1` does that for all of them.
 *The glider's title screen: emulated Snapdragon on the left, Intel NPU on the right. 0.15% of the pixels
 differ noticeably.*
 
+Linux and Windows on ARM64 have only been tested in CI, on machines without an NPU: Linux with all shader
+tests on CPUs and on the emulated Snapdragon, ARM64 with the glider on the CPU.
+
 If you try it on something that is not in bold, please open an issue with the output of
 `cargo run --release --example compare` and `VKNPU_LOG=1`.
 
