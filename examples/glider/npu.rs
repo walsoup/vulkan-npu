@@ -1,10 +1,10 @@
 //! Runs one graph on the NPU again and again, with its state kept in NPU buffers.
 use crate::net::Graph;
-use vulkan_npu::npu::{self, Options, Run};
+use vulkan_npu::npu::{self, Compiled, Options, Run};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
-/// The compiled game.
-pub struct Npu { reqs: [Box<dyn Run>; 2], turn: usize }
+/// The compiled game. It is released after its requests: some runtimes crash if it outlives the program.
+pub struct Npu { reqs: [Box<dyn Run>; 2], turn: usize, _game: Box<dyn Compiled> }
 
 impl Npu {
     /// Input 0 is what the host writes each frame. Inputs 1.. are state and take the outputs of the
@@ -17,8 +17,7 @@ impl Npu {
         let mut reqs = [game.request()?, game.request()?];
         // Two requests take turns, and each reads its state straight from the other's output buffers.
         for i in 0..2 { for s in 1..=states { let from = reqs[i].outputs()[s].clone(); unsafe { reqs[1 - i].link(s, &from)? } } }
-        std::mem::forget(game);
-        Ok(Npu { reqs, turn: 0 })
+        Ok(Npu { reqs, turn: 0, _game: game })
     }
     /// Puts an earlier state back; one of the wrong size is ignored.
     #[allow(dead_code)]
