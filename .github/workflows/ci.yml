@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - run: python3 fetch.py --emulator
-      - run: cargo build --release --examples
+      - run: cargo build --release --lib --examples
       - run: cargo test --release --lib
       - run: echo "VK_ADD_DRIVER_FILES=$PWD/vulkan_npu.linux.json" >> "$GITHUB_ENV"
       - name: Shaders with OpenVINO, on its CPU device
@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: python fetch.py --vendor other
-      - run: cargo build --release --examples
+      - run: cargo build --release --lib --examples
       - run: cargo test --release --lib
       - name: Glider
         run: target/release/examples/glider --demo --frames 100 --shot glider.bmp
