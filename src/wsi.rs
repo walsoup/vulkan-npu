@@ -1,18 +1,28 @@
-//! Window output: finished images are copied to the window with GDI.
+//! Window output: finished images are copied to the window with GDI. Other systems have no windows yet.
+#![cfg_attr(not(windows), allow(unused))]
 use crate::gfx::Image;
 use std::ffi::c_void;
 
 #[repr(C)]
 struct BitmapInfo { size: u32, w: i32, h: i32, planes: u16, bits: u16, rest: [u32; 6], colors: [u32; 4] }
+#[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" { fn GetClientRect(w: isize, r: *mut [i32; 4]) -> i32; fn GetDC(w: isize) -> isize; fn ReleaseDC(w: isize, dc: isize) -> i32; }
+#[cfg(windows)]
 #[link(name = "gdi32")]
 unsafe extern "system" { fn SetDIBitsToDevice(dc: isize, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, first: u32, lines: u32, bits: *const c_void, info: *const BitmapInfo, usage: u32) -> i32; }
 
+#[cfg(not(windows))]
+pub fn size(_: isize) -> Option<(u32, u32)> { None }
+#[cfg(not(windows))]
+pub unsafe fn present(_: isize, _: &Image) {}
+
+#[cfg(windows)]
 pub fn size(w: isize) -> Option<(u32, u32)> {
     let mut r = [0; 4];
     (unsafe { GetClientRect(w, &mut r) } != 0).then_some((r[2] as u32, r[3] as u32))
 }
+#[cfg(windows)]
 pub unsafe fn present(w: isize, i: &Image) { unsafe {
     let t = crate::dispatch::timer("present");
     let n = (i.w * i.h) as usize;
@@ -30,15 +40,7 @@ pub unsafe fn present(w: isize, i: &Image) { unsafe {
             if i.fmt.bgra {
                 px.copy_from_slice(src);
             } else {
-                use std::arch::x86_64::*;
-                let shuf = _mm256_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
-                let mut k = 0;
-                while k + 8 <= n {
-                    let v = _mm256_loadu_si256(src.as_ptr().add(k) as *const __m256i);
-                    _mm256_storeu_si256(px.as_mut_ptr().add(k) as *mut __m256i, _mm256_shuffle_epi8(v, shuf));
-                    k += 8;
-                }
-                for (d, &s) in px[k..].iter_mut().zip(&src[k..]) { *d = s & 0xff00_ff00 | (s & 0xff) << 16 | s >> 16 & 0xff }
+                for (d, &s) in px.iter_mut().zip(src) { *d = s & 0xff00_ff00 | (s & 0xff) << 16 | s >> 16 & 0xff }
             }
             SetDIBitsToDevice(dc, 0, 0, i.w, i.h, 0, 0, 0, i.h, px.as_ptr() as *const c_void, &info, 0);
             if let Some(p) = shot {

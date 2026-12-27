@@ -71,7 +71,7 @@ void main() { n = (model * vec4(nrm, 0.0)).xyz; gl_Position = mvp * vec4(pos, 1.
 const FS: &str = "precision mediump float; varying vec3 n; uniform vec4 color;
 void main() { float d = max(dot(normalize(n), normalize(vec3(0.4, 0.4, 0.8))), 0.0); float s = pow(d, 24.0) * 0.35; gl_FragColor = vec4(color.rgb * (0.2 + 0.8 * d) + s, 1.0); }";
 
-fn main() -> Result<(), Box<dyn std::error::Error>> { unsafe {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> { unsafe {
     let frames: Option<u32> = std::env::args().nth(1).and_then(|s| s.parse().ok());
     let dir = angle_dir().ok_or("no ANGLE found; set ANGLE_DIR")?;
     // Loaded by full path so that libEGL finds this libGLESv2.

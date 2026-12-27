@@ -18,14 +18,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (w, h) = value("--size").and_then(|s| s.split_once('x')).map_or(Ok((320, 180)), |(w, h)| Ok::<_, std::num::ParseIntError>((w.parse()?, h.parse()?)))?;
     let demo = args.iter().any(|a| a == "--demo");
     // Test mode: a fixed time step, no window, no waiting for the screen.
+    if w < 240 || h < 135 { return Err("The smallest picture is 240x135".into()) }
     let frames: Option<usize> = value("--frames").map(|n| n.parse()).transpose()?;
 
     println!("Building the network...");
     let t = Instant::now();
     let game = game::build(w, h);
-    if let Some(p) = value("--dump") { std::fs::write(format!("{p}.xml"), game.graph.xml())?; std::fs::write(format!("{p}.bin"), &game.graph.weights)?; }
+    if let Some(p) = value("--dump") { std::fs::write(format!("{p}.xml"), game.graph.model.xml())?; std::fs::write(format!("{p}.bin"), &game.graph.model.weights)?; std::fs::write(format!("{p}.onnx"), game.graph.model.onnx(vulkan_npu::ir::Caps::ALL))?; }
     let mut npu = npu::Npu::new(&game.graph, game.states)?;
-    println!("Compiled for the NPU in {:.1} s. {w}x{h}, {} MB of weights.", t.elapsed().as_secs_f32(), game.graph.weights.len() >> 20);
+    println!("Compiled for the NPU in {:.1} s. {w}x{h}, {} MB of weights.", t.elapsed().as_secs_f32(), game.graph.model.weights.len() >> 20);
     // Let the world fill up before showing it.
     for _ in 0..40 { npu.start(&game::host_input(0.25, 0.0, false, false))?; npu.finish()?; }
 

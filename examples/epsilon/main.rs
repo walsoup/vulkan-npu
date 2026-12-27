@@ -29,9 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Building the network...");
     let t = Instant::now();
     let game = render::build(w, h);
-    if let Some(p) = value("--dump") { std::fs::write(format!("{p}.xml"), game.graph.xml())?; std::fs::write(format!("{p}.bin"), &game.graph.weights)?; }
+    if let Some(p) = value("--dump") { std::fs::write(format!("{p}.xml"), game.graph.model.xml())?; std::fs::write(format!("{p}.bin"), &game.graph.model.weights)?; std::fs::write(format!("{p}.onnx"), game.graph.model.onnx(vulkan_npu::ir::Caps::ALL))?; }
     let mut npu = npu::Npu::new(&game.graph, game.states)?;
-    println!("Compiled for the NPU in {:.1} s. {w}x{h}, {} MB of weights.", t.elapsed().as_secs_f32(), game.graph.weights.len() >> 20);
+    println!("Compiled for the NPU in {:.1} s. {w}x{h}, {} MB of weights.", t.elapsed().as_secs_f32(), game.graph.model.weights.len() >> 20);
     if let Some(p) = value("--from") { npu.restore(&std::fs::read(p)?)? }
     if let Some(n) = value("--play") { return robot::play(&mut npu, n.parse()?, value("--shots"), has("--clumsy"), w, h) }
 

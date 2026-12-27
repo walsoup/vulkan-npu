@@ -7,7 +7,6 @@
 //! (geometry) or once per pixel (shading), depending on the shape of the input tensor.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::ops::{Add, Mul, Neg, Sub};
 
 // ---- Scalar expressions ----
@@ -86,92 +85,60 @@ pub fn sum(x: impl IntoIterator<Item = S>) -> S { x.into_iter().fold(k(0.0), |a,
 
 // ---- Tensor graph ----
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Ty { F16, I32, I64, U8 }
-impl Ty { fn names(self) -> (&'static str, &'static str) { match self { Ty::F16 => ("FP16", "f16"), Ty::I32 => ("I32", "i32"), Ty::I64 => ("I64", "i64"), Ty::U8 => ("U8", "u8") } } }
-/// A tensor in the graph.
-#[derive(Clone, Copy)]
-pub struct T(usize);
+pub use vulkan_npu::ir::{Dt as Ty, T};
+type Attrs<'a> = &'a [(&'static str, &'a dyn std::fmt::Display)];
+const NUMPY: Attrs = &[("auto_broadcast", &"numpy")];
+/// An `ir::Model` with the operations that a game needs.
 #[derive(Default)]
-pub struct Graph { layers: String, edges: String, pub weights: Vec<u8>, info: Vec<(Ty, Vec<usize>, usize)> }
+pub struct Graph { pub model: vulkan_npu::ir::Model }
 
-pub fn half(x: f32) -> u16 { unsafe { use std::arch::x86_64::*; _mm_extract_epi16::<0>(_mm_cvtps_ph::<0>(_mm_set_ss(x))) as u16 } }
+pub fn half(x: f32) -> u16 { let mut h = [0]; vulkan_npu::npu::narrow(&[x.to_bits()], &mut h); h[0] }
 
 impl Graph {
-    pub fn shape(&self, t: T) -> &[usize] { &self.info[t.0].1 }
-    fn layer(&mut self, op: &str, version: u32, attrs: &str, ins: &[T], out: Option<(Ty, Vec<usize>)>) -> T {
-        let id = self.info.len();
-        let ports = |ty: Ty, s: &[usize], i: usize| format!(r#"<port id="{i}" precision="{}">{}</port>"#, ty.names().0, s.iter().map(|d| format!("<dim>{d}</dim>")).collect::<String>());
-        let _ = write!(self.layers, r#"<layer id="{id}" name="n{id}" type="{op}" version="opset{version}"><data {attrs}/>"#);
-        if !ins.is_empty() {
-            self.layers.push_str("<input>");
-            for (i, t) in ins.iter().enumerate() {
-                let (ty, s, port) = &self.info[t.0];
-                self.layers.push_str(&ports(*ty, s, i));
-                let _ = write!(self.edges, r#"<edge from-layer="{}" from-port="{port}" to-layer="{id}" to-port="{i}"/>"#, t.0);
-            }
-            self.layers.push_str("</input>");
-        }
-        let (ty, s) = out.clone().unwrap_or((Ty::F16, vec![]));
-        if out.is_some() { let _ = write!(self.layers, "<output>{}</output>", ports(ty, &s, ins.len())); }
-        self.layers.push_str("</layer>");
-        self.info.push((ty, s, ins.len()));
-        T(id)
-    }
-    pub fn xml(&self) -> String { format!(r#"<?xml version="1.0"?><net name="glider" version="11"><layers>{}</layers><edges>{}</edges></net>"#, self.layers, self.edges) }
-    fn raw(&mut self, ty: Ty, shape: &[usize], bytes: &[u8]) -> T {
-        while self.weights.len() % 64 != 0 { self.weights.push(0) }
-        let dims = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
-        let attrs = format!(r#"element_type="{}" shape="{dims}" offset="{}" size="{}""#, ty.names().1, self.weights.len(), bytes.len());
-        self.weights.extend(bytes);
-        self.layer("Const", 1, &attrs, &[], Some((ty, shape.to_vec())))
-    }
+    pub fn shape(&self, t: T) -> &[usize] { self.model.shape(t) }
+    fn layer(&mut self, op: &'static str, version: u8, attrs: Attrs, ins: &[T], ty: Ty, shape: &[usize]) -> T { self.model.add(op, version, attrs, ins, ty, shape) }
     pub fn f16(&mut self, shape: &[usize], x: &[f32]) -> T {
         assert_eq!(shape.iter().product::<usize>(), x.len());
         assert!(x.iter().all(|x| x.abs() < 65504.0), "a constant is too big for fp16");
-        self.raw(Ty::F16, shape, &x.iter().flat_map(|x| half(*x).to_le_bytes()).collect::<Vec<_>>())
+        self.model.constant(Ty::F16, shape, &x.iter().flat_map(|x| half(*x).to_le_bytes()).collect::<Vec<_>>())
     }
-    pub fn i32(&mut self, shape: &[usize], x: &[i32]) -> T { self.raw(Ty::I32, shape, &x.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()) }
-    fn i64(&mut self, x: &[usize]) -> T { self.raw(Ty::I64, &[x.len()], &x.iter().flat_map(|x| (*x as i64).to_le_bytes()).collect::<Vec<_>>()) }
+    pub fn i32(&mut self, shape: &[usize], x: &[i32]) -> T { self.model.ints(shape, x) }
+    fn i64(&mut self, x: &[usize]) -> T { self.model.constant(Ty::I64, &[x.len()], &x.iter().flat_map(|x| (*x as i64).to_le_bytes()).collect::<Vec<_>>()) }
     /// An image of constants: `f(channel, y, x)`.
     pub fn image(&mut self, c: usize, h: usize, w: usize, f: impl Fn(usize, usize, usize) -> f32) -> T {
         let x: Vec<f32> = (0..c * h * w).map(|i| f(i / (h * w), i / w % h, i % w)).collect();
         self.f16(&[1, c, h, w], &x)
     }
-    pub fn param(&mut self, ty: Ty, shape: &[usize]) -> T {
-        let dims = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
-        self.layer("Parameter", 1, &format!(r#"element_type="{}" shape="{dims}""#, ty.names().1), &[], Some((ty, shape.to_vec())))
-    }
-    pub fn result(&mut self, t: T) { self.layer("Result", 1, "", &[t], None); }
+    pub fn param(&mut self, ty: Ty, shape: &[usize]) -> T { self.model.param(ty, shape) }
+    pub fn result(&mut self, t: T) { self.model.result(t) }
     /// Elementwise op; `b` may broadcast to `a`.
-    pub fn bin(&mut self, op: &str, a: T, b: T) -> T { let o = (self.info[a.0].0, self.shape(a).to_vec()); self.layer(op, 1, r#"auto_broadcast="numpy""#, &[a, b], Some(o)) }
-    fn un(&mut self, op: &str, attrs: &str, a: T) -> T { let o = (self.info[a.0].0, self.shape(a).to_vec()); self.layer(op, 1, attrs, &[a], Some(o)) }
-    pub fn relu(&mut self, a: T) -> T { self.un("ReLU", "", a) }
-    pub fn clamp(&mut self, a: T, lo: f32, hi: f32) -> T { self.un("Clamp", &format!(r#"min="{lo}" max="{hi}""#), a) }
-    pub fn convert(&mut self, a: T, ty: Ty) -> T { let s = self.shape(a).to_vec(); self.layer("Convert", 1, &format!(r#"destination_type="{}""#, ty.names().1), &[a], Some((ty, s))) }
+    pub fn bin(&mut self, op: &'static str, a: T, b: T) -> T { let s = self.shape(a).to_vec(); self.layer(op, 1, NUMPY, &[a, b], self.model.dt(a), &s) }
+    fn un(&mut self, op: &'static str, attrs: Attrs, a: T) -> T { let s = self.shape(a).to_vec(); self.layer(op, 1, attrs, &[a], self.model.dt(a), &s) }
+    pub fn relu(&mut self, a: T) -> T { self.un("ReLU", &[], a) }
+    pub fn clamp(&mut self, a: T, lo: f32, hi: f32) -> T { self.un("Clamp", &[("min", &lo), ("max", &hi)], a) }
+    pub fn convert(&mut self, a: T, ty: Ty) -> T { self.model.convert(a, ty) }
     pub fn concat(&mut self, axis: usize, x: &[T]) -> T {
         if x.len() == 1 { return x[0] }
         let mut s = self.shape(x[0]).to_vec();
         s[axis] = x.iter().map(|t| self.shape(*t)[axis]).sum();
-        let ty = self.info[x[0].0].0;
-        self.layer("Concat", 1, &format!(r#"axis="{axis}""#), x, Some((ty, s)))
+        self.layer("Concat", 1, &[("axis", &axis)], x, self.model.dt(x[0]), &s)
     }
     pub fn slice(&mut self, a: T, axis: usize, from: usize, len: usize) -> T {
         let mut s = self.shape(a).to_vec();
         if from == 0 && s[axis] == len { return a }
         s[axis] = len;
         let i = [from, from + len, 1, axis].map(|x| self.i64(&[x]));
-        self.layer("Slice", 8, "", &[a, i[0], i[1], i[2], i[3]], Some((self.info[a.0].0, s)))
+        self.layer("Slice", 8, &[], &[a, i[0], i[1], i[2], i[3]], self.model.dt(a), &s)
     }
     pub fn reshape(&mut self, a: T, s: &[usize]) -> T {
         assert_eq!(self.shape(a).iter().product::<usize>(), s.iter().product());
         let d = self.i64(s);
-        self.layer("Reshape", 1, r#"special_zero="false""#, &[a, d], Some((self.info[a.0].0, s.to_vec())))
+        self.layer("Reshape", 1, &[("special_zero", &false)], &[a, d], self.model.dt(a), s)
     }
     pub fn transpose(&mut self, a: T, p: &[usize]) -> T {
-        let s = p.iter().map(|i| self.shape(a)[*i]).collect();
+        let s: Vec<usize> = p.iter().map(|i| self.shape(a)[*i]).collect();
         let d = self.i64(p);
-        self.layer("Transpose", 1, "", &[a, d], Some((self.info[a.0].0, s)))
+        self.layer("Transpose", 1, &[], &[a, d], self.model.dt(a), &s)
     }
     /// Adds rows of zeros to a filter until its outputs fill whole blocks.
     pub fn pad(&mut self, filter: T) -> T {
@@ -186,7 +153,7 @@ impl Graph {
         let mut s = self.shape(x).to_vec();
         assert_eq!(s[1], self.shape(filter)[1]);
         s[1] = self.shape(filter)[0];
-        self.layer("Convolution", 1, r#"strides="1,1" dilations="1,1" pads_begin="0,0" pads_end="0,0" auto_pad="explicit""#, &[x, filter], Some((Ty::F16, s)))
+        self.layer("Convolution", 1, &[("strides", &"1,1"), ("dilations", &"1,1"), ("pads_begin", &"0,0"), ("pads_end", &"0,0"), ("auto_pad", &"explicit")], &[x, filter], Ty::F16, &s)
     }
 
     /// Compiles scalar code. The channels of `x` are its arguments, its results are the channels of
@@ -224,9 +191,9 @@ impl Graph {
                 Kind::Relu => self.relu(args[0]),
                 Kind::Clamp => self.clamp(args[0], 0.0, 1.0),
                 Kind::Mul => self.bin("Multiply", args[0], args[1]),
-                Kind::Sin => self.un("Sin", "", args[0]),
-                Kind::Floor => self.un("Floor", "", args[0]),
-                Kind::Recip => { let one = self.f16(&[1, 1, 1, 1], &[1.0]); let o = self.shape(args[0]).to_vec(); self.layer("Divide", 1, r#"auto_broadcast="numpy" m_pythondiv="true""#, &[one, args[0]], Some((Ty::F16, o))) }
+                Kind::Sin => self.un("Sin", &[], args[0]),
+                Kind::Floor => self.un("Floor", &[], args[0]),
+                Kind::Recip => { let one = self.f16(&[1, 1, 1, 1], &[1.0]); let o = self.shape(args[0]).to_vec(); self.layer("Divide", 1, &[("auto_broadcast", &"numpy"), ("m_pythondiv", &true)], &[one, args[0]], Ty::F16, &o) }
             };
             for (c, n) in ids.iter().enumerate() { at.insert(INPUTS + *n as u32, (tensors.len(), c)); }
             tensors.push(t);
@@ -294,7 +261,7 @@ impl Graph {
         let mut s = self.shape(a).to_vec();
         s[0] = which.len();
         let (i, axis) = (self.i64(which), self.i64(&[0]));
-        self.layer("Gather", 8, r#"batch_dims="0""#, &[a, i, axis], Some((self.info[a.0].0, s)))
+        self.layer("Gather", 8, &[("batch_dims", &0)], &[a, i, axis], self.model.dt(a), &s)
     }
     /// Looks up rows of `table` `[n, c]`: `at` holds row numbers, one per pixel of an image.
     #[allow(dead_code)]
@@ -303,7 +270,7 @@ impl Graph {
         let i = self.convert(at, Ty::I32);
         let (n, axis) = (s[2] * s[3], self.i64(&[0]));
         let i = self.reshape(i, &[n]);
-        let t = self.layer("Gather", 8, r#"batch_dims="0""#, &[table, i, axis], Some((self.info[table.0].0, vec![n, c])));
+        let t = self.layer("Gather", 8, &[("batch_dims", &0)], &[table, i, axis], self.model.dt(table), &[n, c]);
         let t = self.reshape(t, &[1, s[2], s[3], c]);
         self.transpose(t, &[0, 3, 1, 2])
     }

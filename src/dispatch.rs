@@ -1,7 +1,7 @@
 //! Turns shader stages into cached NPU programs, and runs compute dispatches on them.
 use crate::gfx::{View, ViewKey};
 use crate::graph::{BufId, Input, LaneInput, Ty, Val};
-use crate::ov::{self, InBuf, OutBuf, Program, Request};
+use crate::npu::{self, narrow, InBuf, Options, OutBuf, Program, Request};
 use crate::spirv::{Env, Error, ImageInfo, Kernel, Mem, Module, Out, SamplerInfo, Store, StoreKind, Texels, COMPUTE};
 use crate::queue::OUTPUT;
 use std::collections::HashMap;
@@ -186,20 +186,20 @@ fn compile(k: Kernel, half: bool) -> Result<Compiled, String> {
     let live = src(&mut g, k.live);
     let mut c = Compiled { program: None, inputs: vec![], commits, outputs, live, local: k.local, lanes, textures: Default::default(), loaded: Default::default(), ids: Default::default() };
     if outs.is_empty() { return Ok(c) }
-    let (xml, bin, inputs, layers) = g.to_ir(&outs, half);
+    let (model, inputs) = g.lower(&outs, half);
     for i in &inputs { if i.len(lanes as u32) > MAX_WORDS + 1 { return Err(format!("{i:?} is read by the shader and is larger than {MAX_WORDS} words")) } }
-    if let Some(p) = std::env::var_os("VKNPU_DUMP") { // a path prefix; one .xml/.bin pair per program
+    if let Some(p) = std::env::var_os("VKNPU_DUMP") { // a path prefix; each program as OpenVINO IR and as ONNX
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let p = format!("{}{}-{lanes}", p.to_string_lossy(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let _ = std::fs::write(format!("{p}.xml"), &xml);
-        let _ = std::fs::write(format!("{p}.bin"), &bin);
+        let _ = std::fs::write(format!("{p}.xml"), model.xml());
+        let _ = std::fs::write(format!("{p}.bin"), &model.weights);
+        for (name, caps) in [("", crate::ir::Caps::ALL), ("-noshift", crate::ir::Caps { shift: false, ..crate::ir::Caps::ALL }), ("-basic", crate::ir::Caps::NONE)] { let _ = std::fs::write(format!("{p}{name}.onnx"), model.onnx(caps)); }
     }
     let t = std::time::Instant::now();
-    let npu = ov::npu()?;
-    let single_tile = lanes <= 4096;
-    c.program = Some(npu.compile(&xml, &bin, inputs.iter().map(|i| i.half()).collect(), outs.iter().map(|o| half && o.ty() == Ty::F).collect(), single_tile)?);
+    let npu = npu::npu()?;
+    c.program = Some(npu.compile(&model, &Options { single_tile: lanes <= 4096, cache: None })?);
     c.inputs = inputs;
-    if verbose() { eprintln!("[vulkan-npu] compiled {layers} layers x {lanes} lanes for {} in {:.0?}", npu.name, t.elapsed()) }
+    if verbose() { eprintln!("[vulkan-npu] compiled {} layers x {lanes} lanes for {} in {:.0?}", model.layers(), npu.name, t.elapsed()) }
     Ok(c)
 }
 
@@ -234,7 +234,7 @@ impl Compiled {
                     let mut s = TEX_SCRATCH.take();
                     if s.len() < out.len() { s.resize(out.len(), 0) }
                     (**view).plane(info, *comp, &mut s[..out.len()]);
-                    ov::narrow(&s[..out.len()], out);
+                    narrow(&s[..out.len()], out);
                     TEX_SCRATCH.set(s);
                 },
                 (Input::Image { id, comp, .. }, InBuf::U32(out)) => unsafe {
@@ -261,7 +261,7 @@ impl Compiled {
                 let mut s = SCRATCH.take();
                 if s.len() < dst.len() { s.resize(dst.len(), 0) }
                 let changed = lane(slot, k, &mut s[..dst.len()]);
-                if changed { ov::narrow(&s[..dst.len()], dst) }
+                if changed { narrow(&s[..dst.len()], dst) }
                 SCRATCH.set(s);
                 changed
             }

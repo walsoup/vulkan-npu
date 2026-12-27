@@ -189,13 +189,14 @@ fn properties() -> vk::PhysicalDeviceProperties {
     l.point_size_granularity = 0.125;
     l.line_width_granularity = 0.125;
     l.standard_sample_locations = 1;
-    let name = crate::ov::npu().map(|n| n.name.clone()).unwrap_or_default();
+    let (name, [vendor_id, device_id]) = (crate::npu::npu().map(|n| n.name.clone()).unwrap_or_default(), ids());
     vk::PhysicalDeviceProperties {
-        api_version: API, driver_version: vk::make_api_version(0, 0, 1, 0), vendor_id: 0x8086, device_id: 0x7d1d,
+        api_version: API, driver_version: vk::make_api_version(0, 0, 1, 0), vendor_id, device_id,
         device_type: vk::PhysicalDeviceType::OTHER, device_name: text(&format!("{name} (NPU via vulkan-npu)")),
         pipeline_cache_uuid: *b"vulkan-npu-00001", limits: l, sparse_properties: Default::default(), ..Default::default()
     }
 }
+fn ids() -> [u32; 2] { crate::npu::npu().map(|n| [n.vendor, n.device]).unwrap_or_default() }
 const QUEUE: vk::QueueFamilyProperties = vk::QueueFamilyProperties {
     queue_flags: vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw()),
     queue_count: 1, timestamp_valid_bits: 0, min_image_transfer_granularity: vk::Extent3D { width: 1, height: 1, depth: 1 },
@@ -203,7 +204,9 @@ const QUEUE: vk::QueueFamilyProperties = vk::QueueFamilyProperties {
 fn features() -> vk::PhysicalDeviceFeatures {
     vk::PhysicalDeviceFeatures { robust_buffer_access: 1, full_draw_index_uint32: 1, independent_blend: 1, depth_clamp: 1, depth_bias_clamp: 0, wide_lines: 1, large_points: 1, multi_draw_indirect: 1, draw_indirect_first_instance: 1, ..Default::default() }
 }
-const DEVICE_EXTENSIONS: [(&CStr, u32); 3] = [(vk::KHR_DRIVER_PROPERTIES_NAME, 1), (vk::KHR_STORAGE_BUFFER_STORAGE_CLASS_NAME, 1), (vk::KHR_SWAPCHAIN_NAME, 70)];
+const ALL_DEVICE_EXTENSIONS: [(&CStr, u32); 3] = [(vk::KHR_DRIVER_PROPERTIES_NAME, 1), (vk::KHR_STORAGE_BUFFER_STORAGE_CLASS_NAME, 1), (vk::KHR_SWAPCHAIN_NAME, 70)];
+/// Windows can only be drawn to on Windows.
+const DEVICE_EXTENSIONS: &[(&CStr, u32)] = if cfg!(windows) { &ALL_DEVICE_EXTENSIONS } else { ALL_DEVICE_EXTENSIONS.split_at(2).0 };
 fn format_properties(f: vk::Format) -> vk::FormatProperties {
     use vk::FormatFeatureFlags as F;
     let Some(i) = format::info(f) else { return Default::default() };
@@ -611,7 +614,8 @@ unsafe fn put<T>(c: *mut Chain, v: T) { unsafe {
 entry_points! {
     fn vkEnumerateInstanceVersion(v: *mut u32) -> vk::Result { *v = API; OK }
     fn vkEnumerateInstanceExtensionProperties(l: *const c_char, n: *mut u32, p: *mut vk::ExtensionProperties) -> vk::Result {
-        fill(&[ext(vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME, 2), ext(vk::KHR_SURFACE_NAME, 25), ext(vk::KHR_WIN32_SURFACE_NAME, 6)], n, p)
+        let all = [ext(vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME, 2), ext(vk::KHR_SURFACE_NAME, 25), ext(vk::KHR_WIN32_SURFACE_NAME, 6)];
+        fill(&all[..if cfg!(windows) { 3 } else { 1 }], n, p) // windows only on Windows
     }
     fn vkEnumerateInstanceLayerProperties(n: *mut u32, p: *mut vk::LayerProperties) -> vk::Result { *n = 0; OK }
     fn vkCreateInstance(i: *const vk::InstanceCreateInfo<'static>, a: Alloc, o: *mut vk::Instance) -> vk::Result {
@@ -625,7 +629,7 @@ entry_points! {
     fn vkGetInstanceProcAddr(i: vk::Instance, n: *const c_char) -> Pfn { proc_addr(n) }
     fn vkGetDeviceProcAddr(d: vk::Device, n: *const c_char) -> Pfn { proc_addr(n) }
     fn vkEnumeratePhysicalDevices(i: vk::Instance, n: *mut u32, o: *mut vk::PhysicalDevice) -> vk::Result {
-        if let Err(e) = crate::ov::npu() { eprintln!("[vulkan-npu] no device: {e}"); *n = 0; return OK }
+        if let Err(e) = crate::npu::npu() { eprintln!("[vulkan-npu] no device: {e}"); *n = 0; return OK }
         let inst = &mut (*(i.as_raw() as *mut Obj<Instance>)).data;
         let p = *inst.phys.get_or_insert_with(|| obj(()));
         fill(&[vk::PhysicalDevice::from_raw(p as u64)], n, o)
@@ -694,7 +698,7 @@ entry_points! {
     fn vkGetPhysicalDeviceExternalSemaphoreProperties(p: vk::PhysicalDevice, i: *const c_void, o: *mut vk::ExternalSemaphoreProperties<'static>) { put(o as *mut Chain, vk::ExternalSemaphoreProperties::default()) }
     fn vkEnumerateDeviceExtensionProperties(p: vk::PhysicalDevice, l: *const c_char, n: *mut u32, o: *mut vk::ExtensionProperties) -> vk::Result {
         if !l.is_null() { *n = 0; return OK }
-        fill(&DEVICE_EXTENSIONS.map(|(e, v)| ext(e, v)), n, o)
+        fill(&DEVICE_EXTENSIONS.iter().map(|(e, v)| ext(e, *v)).collect::<Vec<_>>(), n, o)
     }
     fn vkEnumerateDeviceLayerProperties(p: vk::PhysicalDevice, n: *mut u32, o: *mut vk::LayerProperties) -> vk::Result { *n = 0; OK }
 
@@ -940,7 +944,8 @@ entry_points! {
     fn vkDestroyPipelineCache(d: vk::Device, c: vk::PipelineCache, a: Alloc) { free::<u64>(c) }
     fn vkGetPipelineCacheData(d: vk::Device, c: vk::PipelineCache, n: *mut usize, p: *mut c_void) -> vk::Result {
         let mut h = [0u8; 32];
-        for (k, v) in [32u32, 1, 0x8086, 0x7d1d].iter().enumerate() { h[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes()) }
+        let [vendor, device] = ids();
+        for (k, v) in [32u32, 1, vendor, device].iter().enumerate() { h[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes()) }
         h[16..].copy_from_slice(b"vulkan-npu-00001");
         if p.is_null() { *n = 32; return OK }
         if *n < 32 { *n = 0; return vk::Result::INCOMPLETE }

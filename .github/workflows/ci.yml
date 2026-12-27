@@ -1,0 +1,50 @@
+name: CI
+on: [push, pull_request]
+permissions: { contents: read }
+env: { VKNPU_LOG: 1 }
+
+jobs:
+  # The same shaders and one game on everything that works without an NPU in the machine. Mesa's
+  # software Vulkan driver gives the results to compare with.
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      - run: python3 fetch.py --emulator
+      - run: cargo build --release --examples
+      - run: cargo test --release --lib
+      - run: echo "VK_ADD_DRIVER_FILES=$PWD/vulkan_npu.linux.json" >> "$GITHUB_ENV"
+      - name: Shaders with OpenVINO, on its CPU device
+        run: target/release/examples/compare
+        env: { VKNPU_BACKEND: openvino, VKNPU_DEVICE: CPU }
+      - name: Shaders with ONNX Runtime, on its CPU provider
+        run: target/release/examples/compare
+        env: { VKNPU_BACKEND: onnxruntime, VKNPU_DEVICE: CPU }
+      - name: Shaders with ONNX Runtime, using only the most basic operations
+        run: target/release/examples/compare
+        env: { VKNPU_BACKEND: onnxruntime, VKNPU_DEVICE: CPU, VKNPU_BASIC: 1 }
+      - name: Shaders on Qualcomm's emulator of a Snapdragon X Elite NPU
+        run: target/release/examples/compare
+        env: { VKNPU_BACKEND: onnxruntime, VKNPU_DEVICE: CPU, VKNPU_EP: QNN, VKNPU_EP_OPTIONS: htp_arch=73;soc_model=60 }
+      - name: Glider
+        run: target/release/examples/glider --demo --frames 100 --shot glider.bmp
+        env: { VKNPU_BACKEND: onnxruntime, VKNPU_DEVICE: CPU }
+      - uses: actions/upload-artifact@v4
+        with: { name: glider, path: glider.bmp }
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025, windows-11-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: python fetch.py --vendor other
+      - run: cargo build --release --examples
+      - run: cargo test --release --lib
+      - name: Glider
+        run: target/release/examples/glider --demo --frames 100 --shot glider.bmp
+        env: { VKNPU_BACKEND: onnxruntime, VKNPU_DEVICE: CPU }

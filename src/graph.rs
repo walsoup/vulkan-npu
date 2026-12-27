@@ -1,11 +1,12 @@
-//! Tensor graph with constant folding and hash-consing, serialised to OpenVINO IR.
+//! Graph of shader values with constant folding and hash-consing, lowered to tensor operations.
 //! Every node is a vector: per-lane values have length `lanes`, uniform ones length 1, and memory
 //! (buffers, shared memory, textures) its own length.
+use crate::ir::{Dt, Model, T};
 use std::collections::HashMap;
-use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty { I, F, B }
+impl Ty { fn dt(self) -> Dt { match self { Ty::I => Dt::I32, Ty::F => Dt::F32, Ty::B => Dt::Bool } } }
 
 /// A scalar shader value: a known constant or a graph node.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -492,12 +493,12 @@ impl Graph {
         }).collect()
     }
 
-    // ---- serialisation ----
-    /// Emits OpenVINO IR for `outs`. Returns (xml, weights, inputs in parameter order, layer count).
+    // ---- output ----
+    /// Lowers the graph to tensor operations. Returns them with the inputs in parameter order.
     /// `half` makes float outputs fp16.
-    pub fn to_ir(&self, outs: &[Val], half: bool) -> (String, Vec<u8>, Vec<Input>, usize) {
-        // Helper: if all matrix entries of a MatVec are constant-index gathers from one buffer,
-        // fold them into a single Gather of shape [1, cols, rows] instead of cols*rows scalar gathers.
+    pub fn lower(&self, outs: &[Val], half: bool) -> (Model, Vec<Input>) {
+        // Matrix entries that are all constant-index gathers from one buffer become a single Gather
+        // of shape [1, cols, rows].
         let mat_gather = |args: &[Val]| -> Option<(u32, Vec<i32>)> {
             let mut buf = None;
             let mut idxs = Vec::with_capacity(args.len());
@@ -511,27 +512,21 @@ impl Graph {
             }
             buf.map(|b| (b, idxs))
         };
+        let node = |v: &Val| if let Val::N(n, _) = v { Some(*n) } else { None };
         let mut live = vec![false; self.nodes.len()];
-        let mut stack: Vec<u32> = outs.iter().filter_map(|v| if let Val::N(n, _) = v { Some(*n) } else { None }).collect();
+        let mut stack: Vec<u32> = outs.iter().filter_map(node).collect();
         while let Some(n) = stack.pop() {
             if std::mem::replace(&mut live[n as usize], true) { continue }
             let nd = &self.nodes[n as usize];
             if let Op::MatVec { cols, .. } = nd.op {
                 if let Some((buf, _)) = mat_gather(&nd.args[cols as usize..]) {
-                    stack.extend(nd.args[..cols as usize].iter().filter_map(|v| if let Val::N(m, _) = v { Some(*m) } else { None }));
+                    stack.extend(nd.args[..cols as usize].iter().filter_map(node));
                     stack.push(buf);
                     continue;
                 }
             }
-            stack.extend(nd.args.iter().filter_map(|v| if let Val::N(n, _) = v { Some(*n) } else { None }));
+            stack.extend(nd.args.iter().filter_map(node));
         }
-        let (mut layers, mut edges, mut bin, mut inputs) = (String::new(), String::new(), vec![], vec![]);
-        let mut consts: HashMap<(Val, bool), usize> = HashMap::new();
-        let mut ids: HashMap<u32, usize> = HashMap::new();
-        // Output port number per layer: outputs are numbered after the inputs.
-        let mut ports: HashMap<usize, usize> = HashMap::new();
-        let mut next = 0usize;
-        let prec = |t: Ty| match t { Ty::I => ("I32", "i32"), Ty::F => ("FP32", "f32"), Ty::B => ("BOOL", "boolean") };
         // The NPU is much faster on image-like 4D tensors than on long vectors, so that is what
         // per-lane values become unless something needs them as vectors. Arithmetic is fastest on
         // 128-wide rows, but gathers and small lane counts want a single column.
@@ -544,229 +539,95 @@ impl Graph {
             grid[i] = match &n.op { Op::Input(i) => matches!(i, Input::Lane(_)), Op::Broadcast | Op::MatVec { .. } | Op::Extract(_) => true, Op::Gather => arg(&n.args[1]), _ => n.args.iter().any(arg) };
         } }
         let column = self.lanes < 256 || self.lanes % 128 != 0 || used().any(|(i, n)| n.op == Op::Gather && grid[i]);
-        let dims = |i: usize| if grid[i] { if column { vec![1, 1, self.lanes, 1] } else { vec![1, 1, self.lanes / 128, 128] } } else { vec![self.nodes[i].len] };
-        let list = |d: &[u32]| d.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
-        let tags = |d: &[u32]| d.iter().map(|d| format!("<dim>{d}</dim>")).collect::<String>();
-        let mut shape_consts: HashMap<Vec<u32>, usize> = HashMap::new();
-        let mut shape_const = |d: &[u32], layers: &mut String, bin: &mut Vec<u8>, next: &mut usize| -> usize {
-            *shape_consts.entry(d.to_vec()).or_insert_with(|| {
-                while bin.len() % 4 != 0 { bin.push(0) }
-                let id = *next;
-                let _ = write!(layers, r#"<layer id="{id}" name="s{id}" type="Const" version="opset1"><data element_type="i32" shape="{0}" offset="{1}" size="{2}"/><output><port id="0" precision="I32"><dim>{0}</dim></port></output></layer>"#, d.len(), bin.len(), d.len() * 4);
-                for x in d { bin.extend((*x as i32).to_le_bytes()) }
-                *next += 1;
-                id
-            })
-        };
-        for (i, n) in self.nodes.iter().enumerate().filter(|(i, _)| live[*i]) {
-            if let Op::MatVec { rows, cols } = n.op {
-                let (rows, cols) = (rows as usize, cols as usize);
-                let mut val_id = |a: Val, layers: &mut String, bin: &mut Vec<u8>, next: &mut usize| -> (usize, Vec<u32>) {
-                    match a {
-                        Val::N(m, _) => (ids[&m], dims(m as usize)),
-                        c => {
-                            let id = *consts.entry((c, false)).or_insert_with(|| {
-                                let bytes: Vec<u8> = match c { Val::I(x) => x.to_le_bytes().to_vec(), Val::F(x) => x.to_le_bytes().to_vec(), Val::B(b) => vec![b as u8], _ => unreachable!() };
-                                while bin.len() % 4 != 0 { bin.push(0) }
-                                let (p, e) = prec(c.ty());
-                                let id = *next;
-                                let _ = write!(layers, r#"<layer id="{id}" name="c{id}" type="Const" version="opset1"><data element_type="{e}" shape="1" offset="{}" size="{}"/><output><port id="0" precision="{p}"><dim>1</dim></port></output></layer>"#, bin.len(), bytes.len());
-                                bin.extend(bytes);
-                                *next += 1;
-                                id
-                            });
-                            (id, vec![1])
-                        }
-                    }
-                };
-                // Reshape each per-lane input to [1, lanes, 1] and Concat -> [1, lanes, cols].
-                let sh_v1 = shape_const(&[1, self.lanes, 1], &mut layers, &mut bin, &mut next);
-                let d_v1 = tags(&[1, self.lanes, 1]);
-                let mut v_parts = Vec::with_capacity(cols);
-                for &a in &n.args[..cols] {
-                    let (src, sd) = val_id(a, &mut layers, &mut bin, &mut next);
-                    let r = next; next += 1;
-                    let _ = write!(layers, r#"<layer id="{r}" name="mvv{r}" type="Reshape" version="opset1"><data special_zero="false"/><input><port id="0" precision="FP32">{}</port><port id="1" precision="I32"><dim>3</dim></port></input><output><port id="2" precision="FP32">{d_v1}</port></output></layer>"#, tags(&sd));
-                    let _ = write!(edges, r#"<edge from-layer="{src}" from-port="{}" to-layer="{r}" to-port="0"/><edge from-layer="{sh_v1}" from-port="0" to-layer="{r}" to-port="1"/>"#, ports.get(&src).copied().unwrap_or(0));
-                    ports.insert(r, 2);
-                    v_parts.push(r);
+        let lanes = self.lanes as usize;
+        let dims = |i: usize| if grid[i] { if column { vec![1, 1, lanes, 1] } else { vec![1, 1, lanes / 128, 128] } } else { vec![self.nodes[i].len as usize] };
+
+        let mut o = Lower { m: Model::default(), consts: HashMap::new(), shapes: HashMap::new(), ids: HashMap::new() };
+        let (mut inputs, mut splits) = (vec![], HashMap::new());
+        for (i, n) in used() {
+            let (dt, shape) = (n.ty.dt(), dims(i));
+            let t = match &n.op {
+                Op::MatVec { rows, cols } => {
+                    let (rows, cols) = (*rows as usize, *cols as usize);
+                    // Join the per-lane inputs to [1, lanes, cols].
+                    let v: Vec<T> = n.args[..cols].iter().map(|a| { let a = o.val(*a); o.reshape(a, &[1, lanes, 1]) }).collect();
+                    let v = o.m.add("Concat", 1, &[("axis", &2)], &v, Dt::F32, &[1, lanes, cols]);
+                    let m = if let Some((buf, idxs)) = mat_gather(&n.args[cols..]) {
+                        let (at, axis) = (o.m.ints(&[1, cols, rows], &idxs), o.scalar(0));
+                        o.m.add("Gather", 8, &[("batch_dims", &0)], &[o.ids[&buf], at, axis], Dt::F32, &[1, cols, rows])
+                    } else {
+                        let m: Vec<T> = n.args[cols..].iter().map(|a| o.val(*a)).collect();
+                        let m = o.m.add("Concat", 1, &[("axis", &0)], &m, Dt::F32, &[cols * rows]);
+                        o.reshape(m, &[1, cols, rows])
+                    };
+                    let p = o.m.add("MatMul", 1, &[("transpose_a", &false), ("transpose_b", &false)], &[v, m], Dt::F32, &[1, lanes, rows]);
+                    let axis = o.scalar(2);
+                    splits.insert(i as u32, o.m.split("Split", 1, &[("num_splits", &rows)], &[p, axis], rows, Dt::F32, &[1, lanes, 1]));
+                    continue;
                 }
-                let v_cat = next; next += 1;
-                let d_vc = tags(&[1, self.lanes, cols as u32]);
-                let _ = write!(layers, r#"<layer id="{v_cat}" name="mvc{v_cat}" type="Concat" version="opset1"><data axis="2"/><input>"#);
-                for (k, &vp) in v_parts.iter().enumerate() {
-                    let _ = write!(layers, r#"<port id="{k}" precision="FP32">{d_v1}</port>"#);
-                    let _ = write!(edges, r#"<edge from-layer="{vp}" from-port="2" to-layer="{v_cat}" to-port="{k}"/>"#);
+                Op::Extract(r) => { let t = splits[&node(&n.args[0]).unwrap()][*r as usize]; o.reshape(t, &shape) }
+                // Half-precision inputs widen back to f32 in the graph, which the compiler folds away.
+                Op::Input(inp) => { inputs.push(inp.clone()); if inp.half() { let t = o.m.param(Dt::F16, &shape); o.m.convert(t, Dt::F32) } else {
+                    let t = o.m.param(dt, &shape);
+                    match inp {
+                        Input::Lane(LaneInput::Global(_) | LaneInput::Group(_)) => o.m.limit(t, i32::MAX),
+                        Input::Lane(LaneInput::Local(_) | LaneInput::LocalIndex | LaneInput::BatchGroup | LaneInput::Quad { .. }) | Input::GroupSeq { .. } => o.m.limit(t, self.lanes as i32),
+                        _ => {}
+                    }
+                    t
+                } }
+                op => {
+                    let mut args: Vec<T> = n.args.iter().map(|a| o.val(*a)).collect();
+                    match op { // axis or target shape operands
+                        Op::Gather | Op::Scatter | Op::CumSum => args.push(o.scalar(0)),
+                        Op::Sum => args.push(o.val(Val::I(0))),
+                        Op::Broadcast => args.push(o.shape(&shape)),
+                        _ => {}
+                    }
+                    let numpy: &[(&'static str, &dyn std::fmt::Display)] = &[("auto_broadcast", &"numpy")];
+                    let (kind, ver, attrs): (_, _, &[(&'static str, &dyn std::fmt::Display)]) = match op {
+                        Op::Convert => { let t = o.m.convert(args[0], dt); o.ids.insert(i as u32, t); continue }
+                        Op::Gather => ("Gather", 8, &[("batch_dims", &0)]),
+                        Op::Scatter => ("ScatterUpdate", 3, &[]),
+                        Op::Broadcast => ("Broadcast", 3, &[("mode", &"numpy")]),
+                        Op::Concat => ("Concat", 1, &[("axis", &0)]),
+                        Op::CumSum => ("CumSum", 3, &[("exclusive", &true), ("reverse", &false)]),
+                        Op::Sum => ("ReduceSum", 1, &[("keep_dims", &true)]),
+                        Op::Layer(name) => match *name {
+                            "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" => (*name, 13, numpy),
+                            "BitwiseLeftShift" | "BitwiseRightShift" => (*name, 15, numpy),
+                            "Divide" => (*name, 1, &[("auto_broadcast", &"numpy"), ("m_pythondiv", &false)]),
+                            "RoundEven" => ("Round", 5, &[("mode", &"half_to_even")]),
+                            _ if n.args.len() > 1 => (*name, 1, numpy),
+                            _ => (*name, 1, &[]),
+                        },
+                        _ => unreachable!(),
+                    };
+                    o.m.add(kind, ver, attrs, &args, dt, &shape)
                 }
-                let _ = write!(layers, r#"</input><output><port id="{cols}" precision="FP32">{d_vc}</port></output></layer>"#);
-                ports.insert(v_cat, cols);
-                // Build [1, cols, rows] matrix tensor: either one Gather from a uniform buffer, or Concat+Reshape.
-                let d_m = tags(&[1, cols as u32, rows as u32]);
-                let m_res = if let Some((buf, idxs)) = mat_gather(&n.args[cols..]) {
-                    while bin.len() % 4 != 0 { bin.push(0) }
-                    let idx_c = next; next += 1;
-                    let _ = write!(layers, r#"<layer id="{idx_c}" name="mi{idx_c}" type="Const" version="opset1"><data element_type="i32" shape="1,{cols},{rows}" offset="{}" size="{}"/><output><port id="0" precision="I32">{d_m}</port></output></layer>"#, bin.len(), idxs.len() * 4);
-                    for x in &idxs { bin.extend(x.to_le_bytes()) }
-                    let ax0 = *consts.entry((Val::I(0), true)).or_insert_with(|| {
-                        while bin.len() % 4 != 0 { bin.push(0) }
-                        let id = next; next += 1;
-                        let _ = write!(layers, r#"<layer id="{id}" name="c{id}" type="Const" version="opset1"><data element_type="i32" shape="" offset="{}" size="4"/><output><port id="0" precision="I32"></port></output></layer>"#, bin.len());
-                        bin.extend(0i32.to_le_bytes());
-                        id
-                    });
-                    let bsrc = ids[&buf];
-                    let bd = tags(&dims(buf as usize));
-                    let g = next; next += 1;
-                    let _ = write!(layers, r#"<layer id="{g}" name="mg{g}" type="Gather" version="opset8"><data batch_dims="0"/><input><port id="0" precision="FP32">{bd}</port><port id="1" precision="I32">{d_m}</port><port id="2" precision="I32"></port></input><output><port id="3" precision="FP32">{d_m}</port></output></layer>"#);
-                    let _ = write!(edges, r#"<edge from-layer="{bsrc}" from-port="{}" to-layer="{g}" to-port="0"/><edge from-layer="{idx_c}" from-port="0" to-layer="{g}" to-port="1"/><edge from-layer="{ax0}" from-port="0" to-layer="{g}" to-port="2"/>"#, ports.get(&bsrc).copied().unwrap_or(0));
-                    ports.insert(g, 3);
-                    g
-                } else {
-                    let m_cat = next; next += 1;
-                    let m_len = cols * rows;
-                    let _ = write!(layers, r#"<layer id="{m_cat}" name="mvm{m_cat}" type="Concat" version="opset1"><data axis="0"/><input>"#);
-                    for (k, &a) in n.args[cols..].iter().enumerate() {
-                        let (src, _) = val_id(a, &mut layers, &mut bin, &mut next);
-                        let _ = write!(layers, r#"<port id="{k}" precision="FP32"><dim>1</dim></port>"#);
-                        let _ = write!(edges, r#"<edge from-layer="{src}" from-port="{}" to-layer="{m_cat}" to-port="{k}"/>"#, ports.get(&src).copied().unwrap_or(0));
-                    }
-                    let _ = write!(layers, r#"</input><output><port id="{m_len}" precision="FP32"><dim>{m_len}</dim></port></output></layer>"#);
-                    ports.insert(m_cat, m_len);
-                    let sh_m = shape_const(&[1, cols as u32, rows as u32], &mut layers, &mut bin, &mut next);
-                    let r = next; next += 1;
-                    let _ = write!(layers, r#"<layer id="{r}" name="mvr{r}" type="Reshape" version="opset1"><data special_zero="false"/><input><port id="0" precision="FP32"><dim>{m_len}</dim></port><port id="1" precision="I32"><dim>3</dim></port></input><output><port id="2" precision="FP32">{d_m}</port></output></layer>"#);
-                    let _ = write!(edges, r#"<edge from-layer="{m_cat}" from-port="{m_len}" to-layer="{r}" to-port="0"/><edge from-layer="{sh_m}" from-port="0" to-layer="{r}" to-port="1"/>"#);
-                    ports.insert(r, 2);
-                    r
-                };
-                // MatMul: [1, lanes, cols] x [1, cols, rows] -> [1, lanes, rows].
-                let mm = next; next += 1;
-                let d_o = tags(&[1, self.lanes, rows as u32]);
-                let _ = write!(layers, r#"<layer id="{mm}" name="mm{mm}" type="MatMul" version="opset1"><data transpose_a="false" transpose_b="false"/><input><port id="0" precision="FP32">{d_vc}</port><port id="1" precision="FP32">{d_m}</port></input><output><port id="2" precision="FP32">{d_o}</port></output></layer>"#);
-                let _ = write!(edges, r#"<edge from-layer="{v_cat}" from-port="{cols}" to-layer="{mm}" to-port="0"/><edge from-layer="{m_res}" from-port="{}" to-layer="{mm}" to-port="1"/>"#, ports[&m_res]);
-                ports.insert(mm, 2);
-                // Split along axis 2 into `rows` outputs of [1, lanes, 1].
-                let ax2 = *consts.entry((Val::I(2), true)).or_insert_with(|| {
-                    while bin.len() % 4 != 0 { bin.push(0) }
-                    let id = next; next += 1;
-                    let _ = write!(layers, r#"<layer id="{id}" name="c{id}" type="Const" version="opset1"><data element_type="i32" shape="" offset="{}" size="4"/><output><port id="0" precision="I32"></port></output></layer>"#, bin.len());
-                    bin.extend(2i32.to_le_bytes());
-                    id
-                });
-                let sp = next; next += 1;
-                let _ = write!(layers, r#"<layer id="{sp}" name="sp{sp}" type="Split" version="opset1"><data num_splits="{rows}"/><input><port id="0" precision="FP32">{d_o}</port><port id="1" precision="I32"></port></input><output>"#);
-                for r in 0..rows { let _ = write!(layers, r#"<port id="{}" precision="FP32">{d_v1}</port>"#, 2 + r); }
-                let _ = write!(layers, "</output></layer>");
-                let _ = write!(edges, r#"<edge from-layer="{mm}" from-port="2" to-layer="{sp}" to-port="0"/><edge from-layer="{ax2}" from-port="0" to-layer="{sp}" to-port="1"/>"#);
-                ids.insert(i as u32, sp);
-                continue;
-            }
-            if let Op::Extract(r) = n.op {
-                let Val::N(m, _) = n.args[0] else { unreachable!() };
-                let sp = ids[&m];
-                let d_out = dims(i);
-                let sh_o = shape_const(&d_out, &mut layers, &mut bin, &mut next);
-                let id = next; next += 1;
-                let _ = write!(layers, r#"<layer id="{id}" name="ex{i}" type="Reshape" version="opset1"><data special_zero="false"/><input><port id="0" precision="FP32">{}</port><port id="1" precision="I32"><dim>{}</dim></port></input><output><port id="2" precision="FP32">{}</port></output></layer>"#, tags(&[1, self.lanes, 1]), d_out.len(), tags(&d_out));
-                let _ = write!(edges, r#"<edge from-layer="{sp}" from-port="{}" to-layer="{id}" to-port="0"/><edge from-layer="{sh_o}" from-port="0" to-layer="{id}" to-port="1"/>"#, 2 + r as usize);
-                ports.insert(id, 2);
-                ids.insert(i as u32, id);
-                continue;
-            }
-            let mut args: Vec<(usize, Ty, Vec<u32>)> = vec![];
-            let mut operands: Vec<(Val, bool)> = n.args.iter().map(|a| (*a, false)).collect();
-            match n.op { // axis or target shape operands
-                Op::Gather | Op::Scatter | Op::CumSum => operands.push((Val::I(0), true)),
-                Op::Sum => operands.push((Val::I(0), false)),
-                _ => {}
-            }
-            for (a, scalar) in operands {
-                args.push(match a {
-                    Val::N(m, t) => (ids[&m], t, dims(m as usize)),
-                    c => {
-                        let id = *consts.entry((c, scalar)).or_insert_with(|| {
-                            let bytes: Vec<u8> = match c { Val::I(x) => x.to_le_bytes().to_vec(), Val::F(x) => x.to_le_bytes().to_vec(), Val::B(b) => vec![b as u8], _ => unreachable!() };
-                            while bin.len() % 4 != 0 { bin.push(0) }
-                            let (p, e) = prec(c.ty());
-                            let (shape, dim) = if scalar { ("", "") } else { ("1", "<dim>1</dim>") };
-                            let _ = write!(layers, r#"<layer id="{next}" name="c{next}" type="Const" version="opset1"><data element_type="{e}" shape="{shape}" offset="{}" size="{}"/><output><port id="0" precision="{p}">{dim}</port></output></layer>"#, bin.len(), bytes.len());
-                            bin.extend(bytes);
-                            next += 1;
-                            next - 1
-                        });
-                        (id, c.ty(), if scalar { vec![] } else { vec![1] })
-                    }
-                });
-            }
-            if n.op == Op::Broadcast { // target shape
-                let d = dims(i);
-                while bin.len() % 4 != 0 { bin.push(0) }
-                let _ = write!(layers, r#"<layer id="{next}" name="s{next}" type="Const" version="opset1"><data element_type="i32" shape="{0}" offset="{1}" size="{2}"/><output><port id="0" precision="I32"><dim>{0}</dim></port></output></layer>"#, d.len(), bin.len(), d.len() * 4);
-                for x in &d { bin.extend((*x as i32).to_le_bytes()) }
-                args.push((next, Ty::I, vec![d.len() as u32]));
-                next += 1;
-            }
-            let (p, e) = prec(n.ty);
-            // Half-precision inputs widen back to f32 in the graph, which the compiler folds away.
-            if let Op::Input(inp) = &n.op { if inp.half() {
-                let (s, d) = (list(&dims(i)), tags(&dims(i)));
-                let _ = write!(layers, r#"<layer id="{next}" name="n{i}h" type="Parameter" version="opset1"><data shape="{s}" element_type="f16"/><output><port id="0" precision="FP16">{d}</port></output></layer>"#);
-                let _ = write!(layers, r#"<layer id="{0}" name="n{i}" type="Convert" version="opset1"><data destination_type="f32"/><input><port id="0" precision="FP16">{d}</port></input><output><port id="1" precision="FP32">{d}</port></output></layer>"#, next + 1);
-                let _ = write!(edges, r#"<edge from-layer="{next}" from-port="0" to-layer="{}" to-port="0"/>"#, next + 1);
-                inputs.push(inp.clone());
-                ports.insert(next + 1, 1);
-                ids.insert(i as u32, next + 1);
-                next += 2;
-                continue;
-            } }
-            let (kind, ver, data) = match &n.op {
-                Op::Input(inp) => { inputs.push(inp.clone()); ("Parameter", 1, format!(r#"<data shape="{}" element_type="{e}"/>"#, list(&dims(i)))) }
-                Op::Convert => ("Convert", 1, format!(r#"<data destination_type="{e}"/>"#)),
-                Op::Gather => ("Gather", 8, r#"<data batch_dims="0"/>"#.into()),
-                Op::Scatter => ("ScatterUpdate", 3, String::new()),
-                Op::Broadcast => ("Broadcast", 3, r#"<data mode="numpy"/>"#.into()),
-                Op::Concat => ("Concat", 1, r#"<data axis="0"/>"#.into()),
-                Op::CumSum => ("CumSum", 3, r#"<data exclusive="true" reverse="false"/>"#.into()),
-                Op::Sum => ("ReduceSum", 1, r#"<data keep_dims="true"/>"#.into()),
-                Op::MatVec { .. } | Op::Extract(_) => unreachable!(),
-                Op::Layer(name) => match *name {
-                    "BitwiseAnd" | "BitwiseOr" | "BitwiseXor" => (*name, 13, r#"<data auto_broadcast="numpy"/>"#.into()),
-                    "BitwiseLeftShift" | "BitwiseRightShift" => (*name, 15, r#"<data auto_broadcast="numpy"/>"#.into()),
-                    "Divide" => (*name, 1, r#"<data auto_broadcast="numpy" m_pythondiv="false"/>"#.into()),
-                    "RoundEven" => ("Round", 5, r#"<data mode="half_to_even"/>"#.into()),
-                    _ if n.args.len() > 1 => (*name, 1, r#"<data auto_broadcast="numpy"/>"#.into()),
-                    _ => (*name, 1, String::new()),
-                },
             };
-            let _ = write!(layers, r#"<layer id="{next}" name="n{i}" type="{kind}" version="opset{ver}">{data}"#);
-            if !args.is_empty() {
-                layers.push_str("<input>");
-                for (k, (src, t, d)) in args.iter().enumerate() {
-                    let d = tags(d);
-                    let _ = write!(layers, r#"<port id="{k}" precision="{}">{d}</port>"#, prec(*t).0);
-                    let _ = write!(edges, r#"<edge from-layer="{src}" from-port="{}" to-layer="{next}" to-port="{k}"/>"#, ports.get(src).copied().unwrap_or(0));
-                }
-                layers.push_str("</input>");
-            }
-            let _ = write!(layers, r#"<output><port id="{}" precision="{p}">{}</port></output></layer>"#, args.len(), tags(&dims(i)));
-            ports.insert(next, args.len());
-            ids.insert(i as u32, next);
-            next += 1;
+            o.ids.insert(i as u32, t);
         }
-        for (k, o) in outs.iter().enumerate() {
-            let Val::N(n, t) = o else { unreachable!("constant outputs are handled by the host") };
-            let (mut src, d, mut p) = (ids[n], tags(&dims(*n as usize)), prec(*t).0);
-            if half && *t == Ty::F {
-                let _ = write!(layers, r#"<layer id="{next}" name="h{k}" type="Convert" version="opset1"><data destination_type="f16"/><input><port id="0" precision="FP32">{d}</port></input><output><port id="1" precision="FP16">{d}</port></output></layer>"#);
-                let _ = write!(edges, r#"<edge from-layer="{src}" from-port="{}" to-layer="{next}" to-port="0"/>"#, ports.get(&src).copied().unwrap_or(0));
-                ports.insert(next, 1);
-                (src, p) = (next, "FP16");
-                next += 1;
-            }
-            let _ = write!(layers, r#"<layer id="{next}" name="r{k}" type="Result" version="opset1"><input><port id="0" precision="{p}">{d}</port></input></layer>"#);
-            let _ = write!(edges, r#"<edge from-layer="{src}" from-port="{}" to-layer="{next}" to-port="0"/>"#, ports.get(&src).copied().unwrap_or(0));
-            next += 1;
+        for v in outs {
+            let mut t = o.ids[&node(v).expect("constant outputs are handled by the host")];
+            if half && v.ty() == Ty::F { t = o.m.convert(t, Dt::F16) }
+            o.m.result(t);
         }
-        (format!(r#"<?xml version="1.0"?><net name="shader" version="11"><layers>{layers}</layers><edges>{}</edges></net>"#, edges), bin, inputs, next)
+        (o.m, inputs)
     }
+}
+
+/// A model under construction, with what its constants and graph nodes became.
+struct Lower { m: Model, consts: HashMap<(Val, bool), T>, shapes: HashMap<Vec<usize>, T>, ids: HashMap<u32, T> }
+impl Lower {
+    fn constant(&mut self, v: Val, scalar: bool) -> T {
+        *self.consts.entry((v, scalar)).or_insert_with(|| {
+            let b = match v { Val::I(x) => x.to_le_bytes().to_vec(), Val::F(x) => x.to_le_bytes().to_vec(), Val::B(b) => vec![b as u8], Val::N(..) => unreachable!() };
+            self.m.constant(v.ty().dt(), if scalar { &[] } else { &[1] }, &b)
+        })
+    }
+    fn val(&mut self, v: Val) -> T { if let Val::N(n, _) = v { self.ids[&n] } else { self.constant(v, false) } }
+    fn scalar(&mut self, v: i32) -> T { self.constant(Val::I(v), true) }
+    fn shape(&mut self, s: &[usize]) -> T { *self.shapes.entry(s.to_vec()).or_insert_with(|| self.m.ints(&[s.len()], &s.iter().map(|d| *d as i32).collect::<Vec<_>>())) }
+    fn reshape(&mut self, t: T, s: &[usize]) -> T { let (to, dt) = (self.shape(s), self.m.dt(t)); self.m.add("Reshape", 1, &[("special_zero", &false)], &[t, to], dt, s) }
 }

@@ -383,6 +383,7 @@ pub fn build(w: usize, h: usize) -> Game {
     let host = g.param(Ty::F16, &[1, 4, 1, 1]);
     let state = g.param(Ty::F16, &[1, states, 1, 1]);
     let seed = g.param(Ty::I32, &[1, 8, 1, 1]);
+    g.model.limit(seed, 30268);
     // Eight small random number generators in exact integers. They turn every frame, so the world
     // depends on when the player pressed start.
     let mul = g.i32(&[1, 8, 1, 1], &[171, 172, 170, 157, 146, 142, 163, 151]);

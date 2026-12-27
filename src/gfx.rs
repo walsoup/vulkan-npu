@@ -5,7 +5,7 @@ use crate::dispatch::{timer, Compiled, Resources, Src, Stage, BUCKETS};
 use crate::format::{self, f32_to_half, half_to_f32, Fmt};
 use crate::graph::{BufId, Input, LaneInput, Ty};
 use crate::spirv::{ImageInfo, Out, Texels};
-use crate::ov::{InBuf, OutBuf, Request};
+use crate::npu::{InBuf, OutBuf, Request};
 use crate::queue::{self, Region, Shared, OUTPUT};
 use ash::vk;
 use rayon::prelude::*;
@@ -96,7 +96,7 @@ pub unsafe fn clear(v: &View, aspect: vk::ImageAspectFlags, c: &vk::ClearValue, 
         let count = (x1 - x0) as usize;
         let full_row = x0 == 0 && x1 == w;
         if size == 4 {
-            use std::arch::x86_64::*;
+            use crate::simd::*;
             let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
             let vec = _mm256_set1_epi32(word as i32);
             let fill4 = |mut p: *mut u32, mut n: usize| {
@@ -112,7 +112,7 @@ pub unsafe fn clear(v: &View, aspect: vk::ImageAspectFlags, c: &vk::ClearValue, 
             return;
         }
         if size == 2 {
-            use std::arch::x86_64::*;
+            use crate::simd::*;
             let half = u16::from_le_bytes([px[0], px[1]]);
             let vec = _mm256_set1_epi16(half as i16);
             let fill2 = |mut p: *mut u16, mut n: usize| {
@@ -306,7 +306,7 @@ impl GfxPipeline {
                                     let at = n * stride + off;
                                     tmp[k] = if at >= 0 && at as u64 + fmt.size as u64 <= len { (p.add(at as usize) as *const f32).add(comp as usize).read_unaligned() } else { 0.0 };
                                 }
-                                use std::arch::x86_64::*;
+                                use crate::simd::*;
                                 _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(_mm256_loadu_ps(tmp.as_ptr())));
                                 i += 8;
                             }
@@ -626,9 +626,9 @@ impl GfxPipeline {
         if let Some(a) = open { out.push(Run { x: r.x + a, n: r.n - a, ..r }) }
     } }
 
-    /// AVX2 fast path for D16 LESS / LESS_OR_EQUAL depth runs.
+    /// Vector fast path for D16 LESS / LESS_OR_EQUAL depth runs.
     unsafe fn depth_run_d16_fast(&self, z: &[f64; 3], lim: (f32, f32), base: *mut u16, r: Run, le: bool, out: &mut Vec<Run>) { unsafe {
-        use std::arch::x86_64::*;
+        use crate::simd::*;
         let (z0, dz) = (eval(z, r.x as f64 + 0.5, r.y as f64 + 0.5) as f32, z[0] as f32);
         let (vlo, vhi, vscale, vhalf) = (_mm256_set1_ps(lim.0.max(0.0)), _mm256_set1_ps(lim.1.min(1.0)), _mm256_set1_ps(65535.0), _mm256_set1_ps(0.5));
         let vstep = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
@@ -679,9 +679,9 @@ impl GfxPipeline {
         if let Some(a) = open { out.push(Run { x: r.x + a, n: r.n - a, ..r }) }
     } }
 
-    /// AVX2 fast path for D24 / D24S8 LESS / LESS_OR_EQUAL depth runs.
+    /// Vector fast path for D24 / D24S8 LESS / LESS_OR_EQUAL depth runs.
     unsafe fn depth_run_d24_fast(&self, z: &[f64; 3], lim: (f32, f32), base: *mut u32, r: Run, mask: u32, le: bool, out: &mut Vec<Run>) { unsafe {
-        use std::arch::x86_64::*;
+        use crate::simd::*;
         let (z0, dz) = (eval(z, r.x as f64 + 0.5, r.y as f64 + 0.5) as f32, z[0] as f32);
         let (vlo, vhi, vscale, vhalf) = (_mm256_set1_ps(lim.0.max(0.0)), _mm256_set1_ps(lim.1.min(1.0)), _mm256_set1_ps(16_777_215.0), _mm256_set1_ps(0.5));
         let vstep = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
@@ -734,9 +734,9 @@ impl GfxPipeline {
         if let Some(a) = open { out.push(Run { x: r.x + a, n: r.n - a, ..r }) }
     } }
 
-    /// AVX2 fast path for D32 LESS / LESS_OR_EQUAL depth runs.
+    /// Vector fast path for D32 LESS / LESS_OR_EQUAL depth runs.
     unsafe fn depth_run_d32_fast(&self, z: &[f64; 3], lim: (f32, f32), base: *mut f32, r: Run, le: bool, out: &mut Vec<Run>) { unsafe {
-        use std::arch::x86_64::*;
+        use crate::simd::*;
         let (z0, dz) = (eval(z, r.x as f64 + 0.5, r.y as f64 + 0.5) as f32, z[0] as f32);
         let (vlo, vhi) = (_mm256_set1_ps(lim.0), _mm256_set1_ps(lim.1));
         let vstep = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
@@ -847,7 +847,7 @@ impl GfxPipeline {
     /// Keeps only the topmost triangle of every pixel. For opaque draws nothing else is visible.
     /// `owner` covers rows from `top` and holds FREE between calls.
     fn resolve(owner: &mut [u32], runs: &mut Vec<Run>, w: u32, top: u32) {
-        use std::arch::x86_64::*;
+        use crate::simd::*;
         let (mut x0, mut x1, mut y0, mut y1, mut hidden) = (u32::MAX, 0, u32::MAX, 0, false);
         for r in runs.iter() {
             (x0, x1, y0, y1) = (x0.min(r.x), x1.max(r.x + r.n), y0.min(r.y), y1.max(r.y + 1));
@@ -1008,11 +1008,11 @@ impl GfxPipeline {
                 used += n as usize;
                 if n == r.n { next += 1 } else { r.x += n; r.n -= n }
             }
-            // Perspective: w at every lane, shared by all varyings (AVX2 8-wide).
+            // Perspective: w at every lane, shared by all varyings (8 at a time).
             if recip.len() < used { recip.resize(used, 0.0) }
             let curved = |i: &Input| matches!(i, Input::Lane(LaneInput::Attr { loc, ty: Ty::F, .. } | LaneInput::AttrDeriv { loc, .. }) if !self.flat.contains(loc) && !self.linear.contains(loc));
             if c.inputs.iter().any(curved) {
-                use std::arch::x86_64::*;
+                use crate::simd::*;
                 let vone = _mm256_set1_ps(1.0);
                 let vstep = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
                 let recip_ptr = recip.as_mut_ptr();
@@ -1058,7 +1058,7 @@ impl GfxPipeline {
                 ress[di].bufs.get(&id).filter(|b| off < b.words).map_or(0, |b| b.ptr.add(off as usize).read_unaligned())
             };
             let lane = |_, k: LaneInput, buf: InBuf| {
-                use std::arch::x86_64::*;
+                use crate::simd::*;
                 match (k, buf) {
                     (LaneInput::Uniform { id, off, .. }, InBuf::F16(out)) => {
                         let vals: Vec<u16> = (0..ress.len()).map(|di| f32_to_half(f32::from_bits(read_uniform(id, off, di)))).collect();
@@ -1214,7 +1214,7 @@ impl Job {
             let src: [Option<&Src>; 4] = std::array::from_fn(|comp| find(Out::Loc { loc: *k, comp: comp as u8 }));
             if src[0].is_none() { continue }
             if !late && !live && covered.is_empty() && b.blend_enable == 0 && v.fmt.is_rgba8() && v.fmt.n == 4 && !v.fmt.srgb {
-                // Common case: opaque 8-bit colour, converted directly from fp16 outputs with AVX2+F16C.
+                // Common case: opaque 8-bit colour, converted directly from fp16 outputs 8 at a time.
                 #[derive(Clone, Copy)]
                 enum Ch<'a> { F16(&'a [u16]), U32(&'a [u32]), Const(u32) }
                 let shift: [u32; 4] = if v.fmt.bgra { [16, 8, 0, 24] } else { [0, 8, 16, 24] };
@@ -1229,7 +1229,7 @@ impl Job {
                 let keep = (0..4).filter(|c| b.color_write_mask.as_raw() >> c & 1 == 0).fold(0u32, |k, c| k | 0xff << shift[c]);
                 let view = Shared(*v);
                 let row = |(o, r): &(usize, Run)| {
-                    use std::arch::x86_64::*;
+                    use crate::simd::*;
                     let n = r.n as usize;
                     let dst = view.get().pixel(0, r.x, r.y) as *mut u32;
                     let vzero = _mm256_setzero_ps();

@@ -236,6 +236,7 @@ pub fn build(w: usize, h: usize) -> Game {
     let host = g.param(Ty::F16, &[1, HOST, 1, 1]);
     let state = g.param(Ty::F16, &[1, states, 1, 1]);
     let seed = g.param(Ty::I32, &[1, RANDOM, 1, 1]);
+    g.model.limit(seed, 30268);
     // Small random number generators in exact integers. They turn every frame.
     let mul = g.i32(&[1, RANDOM, 1, 1], &[171, 172, 170, 157].repeat(4));
     let inc = g.i32(&[1, RANDOM, 1, 1], &(0..RANDOM as i32).map(|i| 11 + 1013 * i).collect::<Vec<_>>());

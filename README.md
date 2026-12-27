@@ -2,22 +2,54 @@
 
 # vulkan-npu
 
-An experimental Vulkan driver that runs shaders on an Intel NPU: compute, vertex and fragment.
+An experimental Vulkan driver that runs shaders on the NPU in your laptop: compute, vertex and fragment.
 
-Intel's NPU has no Vulkan driver and no public way to run shader code; it only accepts neural-network
+| | |
+| --- | --- |
+| ![vkcube](assets/cube.png) | ![OpenGL ES gears](assets/gears.png) |
+| Khronos' `vkcube`, shaded by an NPU | OpenGL ES 2 gears, through ANGLE |
+| ![NPU Glider](assets/glider.png) | ![A fight in EPSILON](assets/epsilon-fight.png) |
+| [NPU Glider](#npu-glider), a game that is one neural network | [EPSILON](#epsilon), a role-playing game that is another |
+
+NPUs have no Vulkan drivers and no public way to run shader code; they only accept neural-network
 graphs. This driver plugs into the standard Vulkan loader, symbolically executes a shader's SPIR-V
-into a tensor graph (one element per invocation, branches as masks, loops unrolled), and compiles
-that graph for the NPU with OpenVINO. Shaders never fall back to the CPU or GPU.
+into a tensor graph (one element per invocation, branches as masks, loops unrolled), and has the NPU
+maker's own compiler turn that graph into a program. Shaders never fall back to the CPU or GPU unless
+you ask for that.
 
-It is enough for Khronos' `vkcube`, and for OpenGL ES 2 through ANGLE.
+## Which NPUs
+
+The graph goes to OpenVINO for Intel, and to ONNX Runtime for everything else, where each maker
+supplies a plugin (an "execution provider"). Anything with such a plugin can be tried.
+
+| NPU | Through | Status |
+| --- | --- | --- |
+| Intel Core Ultra | OpenVINO | **Works.** Developed on a Core Ultra 5 125H; later generations are untested |
+| Intel Core Ultra | ONNX Runtime + OpenVINO plugin | **Works**, also with the plugin that Windows Update installs |
+| Qualcomm Snapdragon X | ONNX Runtime + QNN plugin | **Works on Qualcomm's emulator** of the X Elite's NPU: all shader tests and the glider. Not tried on a real one |
+| AMD Ryzen AI | ONNX Runtime + Vitis AI plugin | **Untested.** Found and loaded the same way, but its compiler may refuse some operations |
+| Others | ONNX Runtime + `VKNPU_EP_PATH` | **Untested** |
+
+NPUs disagree about more than speed: Hexagon has no bitwise operations and its integers stop at the
+maximum instead of wrapping around. So the driver asks. The first time it needs an operation it runs a
+small sum with a known answer, and if the device refuses or gets it wrong, builds the operation from
+simpler ones. `VKNPU_BASIC=1` does that for all of them.
+
+![The same frame from both NPUs](assets/snapdragon-emulator.png)
+
+*The glider's title screen: emulated Snapdragon on the left, Intel NPU on the right. 0.15% of the pixels
+differ noticeably.*
+
+If you try it on something that is not in bold, please open an issue with the output of
+`cargo run --release --example compare` and `VKNPU_LOG=1`.
 
 ## Use
 
-Needs Windows, an Intel NPU with its driver, a CPU with AVX2, Rust, and Python with pip (only to
-download OpenVINO).
+Needs Rust, Python 3 (only to download the runtime), the NPU's driver, and on x64 a CPU with AVX2.
+Windows on x64 or ARM64; on Linux only without windows, so for compute and offscreen rendering.
 
 ```powershell
-.\setup.ps1
+.\setup.ps1                                          # recognises the NPU; or name it: -Vendor qualcomm
 cargo build --release --examples
 .\demo.ps1 cube                                      # vkcube, from demos\ or the Vulkan SDK
 .\demo.ps1 gears                                     # OpenGL ES gears; borrows ANGLE from VS Code, or set ANGLE_DIR
@@ -29,15 +61,36 @@ vulkaninfo --summary                                 # lists "Intel(R) AI Boost 
 cargo run --release --example compare                # same compute shaders on NPU and GPU, results compared
 ```
 
+On Linux: `./setup.sh`, then `export VK_ADD_DRIVER_FILES=$PWD/vulkan_npu.linux.json`.
+
 `.\setup.ps1 -Register` exposes the NPU to all of your Vulkan apps; `-Unregister` undoes it.
 
 | Variable | Effect |
 | --- | --- |
 | `VKNPU_LOG=1` | Log compiles, dispatches and frame times to stderr |
-| `VKNPU_DUMP=prefix` | Write the generated OpenVINO graphs to `prefix<n>-<lanes>.xml` and `.bin` |
+| `VKNPU_DUMP=prefix` | Write the generated graphs to `prefix<n>-<lanes>` as `.xml` and `.bin` (OpenVINO) and `.onnx` |
 | `VKNPU_SHOT=file.bmp` | Write every presented frame to a file |
 | `VKNPU_THREADS=n` | Host threads for rasterising (default: half the CPUs, at most 4) |
-| `VKNPU_OPENVINO_DIR` | Use OpenVINO DLLs from another directory |
+| `VKNPU_BACKEND` | `openvino` or `onnxruntime` (default: the first that finds an NPU) |
+| `VKNPU_DEVICE` | `NPU` (default), `GPU` or `CPU` |
+| `VKNPU_EP=name` | Only use the ONNX Runtime execution provider with this in its name |
+| `VKNPU_EP_PATH` | Library or folder of an execution provider plugin |
+| `VKNPU_EP_OPTIONS="k=v;k=v"` | Settings for the execution provider |
+| `VKNPU_ALLOW_CPU=1` | Let ONNX Runtime run what the NPU refuses on the CPU |
+| `VKNPU_BASIC=1` | Use only the most basic operations |
+| `VKNPU_OPENVINO_DIR`, `VKNPU_ONNXRUNTIME_DIR` | Use a runtime from another directory than `runtime` |
+
+### Without the hardware
+
+`python fetch.py --emulator` gets Qualcomm's emulator, which runs on any x64 PC, slowly:
+
+```powershell
+$env:VKNPU_BACKEND = 'onnxruntime'; $env:VKNPU_DEVICE = 'CPU'; $env:VKNPU_EP = 'QNN'
+$env:VKNPU_EP_OPTIONS = 'htp_arch=73;soc_model=60'   # Snapdragon X Elite
+cargo run --release --example compare
+```
+
+With only the first two variables, everything runs on ONNX Runtime's CPU provider.
 
 ## What runs where
 
@@ -67,6 +120,11 @@ convolution over the screen's rays, and the layers after it find the nearest hit
 
 ## EPSILON
 
+| | |
+| --- | --- |
+| ![Title](assets/epsilon.png) | ![Dropout in the Hidden Woods](assets/epsilon-talk.png) |
+| ![Local Minimum](assets/epsilon-region.png) | ![The Pruner](assets/epsilon-fight.png) |
+
 A short low-poly role-playing game (`examples/epsilon`) built the same way. You are Eps, a weight of
 0.0001 inside a neural network, and the Pruner is coming for everyone who is too small to matter. Four
 regions, eight characters, fights with timed hits, levels, and two endings.
@@ -87,7 +145,7 @@ The first start compiles the graph, which takes 15 to 35 seconds; after that it 
 
 ## Limits
 
-- **`float` is computed in fp16**: about 3 significant digits, maximum 65504. The hardware has no fp32.
+- **`float` is computed in fp16**: about 3 significant digits, maximum 65504. NPUs are built for it.
   32-bit integers are exact. Texture coordinates well above 1 lose sub-texel accuracy.
 - No multisampling, geometry or tessellation shaders, or subgroups. Only 2D textures can be sampled.
 - Float/int bitcasts of runtime values and 8/16/64-bit types are refused at pipeline creation.
@@ -95,11 +153,15 @@ The first start compiles the graph, which takes 15 to 35 seconds; after that it 
 - A buffer the shader reads can be at most 4 MiB, a texture 1M texels.
 - The first use of each shader and size compiles a graph (tens of milliseconds to several seconds).
   Later ones reuse it.
+- ONNX Runtime needs a version that fits the plugin: Intel's from Windows Update works with 1.24 to 1.30,
+  not with 1.31. `fetch.py` pins one that was tested.
 - Not conformant, and reports itself as such.
 
 ## Layout
 
 `src/icd.rs` Vulkan API · `src/spirv.rs` shader translation · `src/graph.rs` graph and integer
-emulation · `src/ov.rs` OpenVINO binding · `src/dispatch.rs` compile cache and execution ·
-`src/gfx.rs` images, rasteriser and draws · `src/queue.rs` worker threads · `src/wsi.rs` windows ·
-`src/format.rs` pixel formats
+emulation · `src/ir.rs` tensor graphs as OpenVINO IR and ONNX, and replacements for missing operations ·
+`src/npu.rs` what a backend has to do, and finding one · `src/ov.rs` OpenVINO · `src/ort.rs` ONNX Runtime ·
+`src/dispatch.rs` compile cache and execution · `src/gfx.rs` images, rasteriser and draws ·
+`src/queue.rs` worker threads · `src/wsi.rs` windows · `src/format.rs` pixel formats · `src/simd.rs`
+vector instructions for CPUs other than x64

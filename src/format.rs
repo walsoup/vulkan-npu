@@ -39,13 +39,17 @@ pub fn info(f: F) -> Option<Fmt> {
 
 #[inline(always)]
 pub fn half_to_f32(h: u16) -> f32 {
-    use std::arch::x86_64::*;
-    unsafe { _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32))) }
+    #[cfg(target_arch = "x86_64")]
+    unsafe { use std::arch::x86_64::*; _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32))) }
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::simd::wide(h)
 }
 #[inline(always)]
 pub fn f32_to_half(f: f32) -> u16 {
-    use std::arch::x86_64::*;
-    unsafe { _mm_cvtsi128_si32(_mm_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(_mm_set_ss(f))) as u16 }
+    #[cfg(not(target_arch = "x86_64"))]
+    return crate::simd::narrow(f);
+    #[cfg(target_arch = "x86_64")]
+    unsafe { use std::arch::x86_64::*; _mm_cvtsi128_si32(_mm_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(_mm_set_ss(f))) as u16 }
 }
 
 impl Fmt {

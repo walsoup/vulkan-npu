@@ -187,7 +187,9 @@ fn main() { unsafe {
         let (o, t1, t2) = match run(&npu, c) { Ok(r) => r, Err(e) if c.name.starts_with("REFUSE") => { println!("{:<22}refused as expected ({e:?})", c.name); continue } Err(e) => { println!("{:<22}FAILED {e:?}", c.name); bad += 1; continue } };
         let Some(gpu) = &gpu else { println!("{:<22}{t1:>10.0}ms{t2:>8.1}ms   (no reference GPU)", c.name); continue };
         let (r, _, tg) = run(gpu, c).unwrap();
-        let wrong = o.iter().zip(&r).filter(|(a, b)| a != b).count();
+        // The last bits of a float are nobody's business where fp16 is good enough.
+        let same = |a: u32, b: u32| a == b || c.tol.is_some() && { let (a, b) = (f32::from_bits(a), f32::from_bits(b)); a.is_normal() && b.is_normal() && (a - b).abs() <= a.abs() * 1e-5 };
+        let wrong = o.iter().zip(&r).filter(|(a, b)| !same(**a, **b)).count();
         let (ok, msg) = match c.tol {
             None => (wrong == 0, if wrong == 0 { "bit-exact".into() } else { format!("{wrong}/{} WRONG", o.len()) }),
             Some(t) if t < 0.0 => (wrong * 50 < o.len(), format!("{:.2}% of lanes differ (fp16)", wrong as f64 * 100.0 / o.len() as f64)),

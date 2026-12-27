@@ -1,3 +1,3 @@
-# Every CPU that ships with an Intel NPU has AVX2, FMA and F16C.
-[build]
+# Every PC with an NPU has AVX2, FMA and F16C. ARM64 has all it needs by default.
+[target.'cfg(target_arch = "x86_64")']
 rustflags = ["-Ctarget-cpu=x86-64-v3"]
